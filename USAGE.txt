@@ -1,0 +1,378 @@
+InboxGuard - How To Use
+=======================
+
+InboxGuard is a local-first email impersonation detector plus an optional
+zero-dependency inbound SMTP gateway. It runs on Node.js 18 or newer, has no
+npm dependencies, and the core detector makes no network calls.
+
+
+1. REQUIREMENTS AND QUICK CHECK
+-------------------------------
+
+  node --version                 # must be 18 or newer
+  cd inboxguard
+  node --test test/              # run the test suite
+  node scripts/benchmark.js      # run the synthetic evaluation
+
+If tests pass, the installation is working.
+
+
+2. COMMAND-LINE CHECKER
+-----------------------
+
+Run the built-in demo:
+
+  node src/cli.js --demo
+
+Check one sender address:
+
+  node src/cli.js --from "PayPal <service@paypa1.com>"
+
+Check with your organization's context:
+
+  node src/cli.js \
+    --from "Ada Lovelace <ada.lovelace@acme-payments.com>" \
+    --own-domain acme.org \
+    --trusted "marysdesigns.org,partner.org" \
+    --vips "Ada Lovelace <ada@acme.org>" \
+    --sensitivity medium
+
+Check a Reply-To mismatch and output JSON:
+
+  node src/cli.js \
+    --from "Acme Billing <help@acme-billing.com>" \
+    --reply-to "collect@evil-payments.top" \
+    --own-domain acme.org \
+    --json
+
+Process a JSONL file (one message per line):
+
+  cat messages.jsonl | node src/cli.js --json
+
+Each JSONL line looks like:
+
+  {"from":"Ada <ada@acme.org>","replyTo":"support@acme.org",
+   "ownDomain":"acme.org","trustedDomains":["partner.org"],
+   "vips":["Ada Lovelace <ada@acme.org>"],"sensitivity":"medium"}
+
+CLI options:
+
+  --demo                    print example assessments
+  --from "Name <addr>"      sender to evaluate
+  --reply-to "addr"         optional Reply-To value
+  --own-domain domain       your organization's domain
+  --trusted a.org,b.org     comma-separated trusted partner domains
+  --vips "Name <addr>"      protected executive/person (repeat via ; list)
+  --sensitivity level       low | medium | high (default medium)
+  --json                    print full JSON result
+  --help                    show CLI help
+
+Results use four buckets: SAFE, CAUTION, SUSPICIOUS, HIGH.
+Suggested actions are: allow, warn, protect, quarantine.
+
+
+3. LIBRARY USE
+--------------
+
+Create a file such as check.mjs in the inboxguard folder:
+
+  import { assessEmail } from "./src/guard.js";
+
+  const result = assessEmail(
+    {
+      from: "Ada Lovelace <ada.lovelace@acme-payments.com>",
+      replyTo: "collect@evil-payments.top"
+    },
+    {
+      ownDomain: "acme.org",
+      trustedDomains: ["marysdesigns.org"],
+      vips: [{ name: "Ada Lovelace", domain: "acme.org" }],
+      sensitivity: "medium"
+    }
+  );
+
+  console.log(result.bucket);   // SAFE | CAUTION | SUSPICIOUS | HIGH
+  console.log(result.action);   // allow | warn | protect | quarantine
+  console.log(result.signals);  // evidence for each finding
+
+Run it:
+
+  node check.mjs
+
+
+4. SMTP GATEWAY - LOCAL TEST SETUP
+----------------------------------
+
+The gateway listens for SMTP (default 127.0.0.1:2525), inspects sender fields,
+adds verdict headers, and relays accepted mail to an upstream SMTP server
+specified with --relay.
+
+For a quick local test, generate a self-signed certificate:
+
+  mkdir -p /tmp/inboxguard-tls
+  openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout /tmp/inboxguard-tls/key.pem \
+    -out /tmp/inboxguard-tls/cert.pem \
+    -days 30 \
+    -subj "/CN=localhost" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+
+Start the gateway against a test upstream SMTP server on 127.0.0.1:2526:
+
+  export INBOXGUARD_SMTP_USER=relay-client
+  export INBOXGUARD_SMTP_PASS='replace-with-a-long-random-secret'
+
+  node src/gateway.js \
+    --listen 127.0.0.1:2525 \
+    --tls-cert /tmp/inboxguard-tls/cert.pem \
+    --tls-key /tmp/inboxguard-tls/key.pem \
+    --require-tls \
+    --require-auth \
+    --relay 127.0.0.1:2526 \
+    --own-domain acme.org \
+    --trusted "marysdesigns.org,partner.org" \
+    --vips "Ada Lovelace <ada@acme.org>;Joel Okon <joel@acme.org>" \
+    --verbose
+
+For a plaintext loopback-only test (never production):
+
+  node src/gateway.js \
+    --listen 127.0.0.1:2525 \
+    --allow-insecure-auth \
+    --relay 127.0.0.1:2526 \
+    --own-domain acme.org \
+    --verbose
+
+
+5. SMTP GATEWAY - PRODUCTION SETUP
+----------------------------------
+
+Recommended production shape:
+
+  Internet -> MX / verifying MTA -> InboxGuard gateway -> mailbox MTA
+
+or, for an inbound edge gateway:
+
+  Internet -> InboxGuard gateway (STARTTLS) -> local mailbox MTA
+
+Typical production launch:
+
+  export INBOXGUARD_RELAY_USER=relay-client
+  export INBOXGUARD_RELAY_PASS='relay-secret-from-secret-store'
+
+  node src/gateway.js \
+    --listen 0.0.0.0:2525 \
+    --tls-cert /etc/inboxguard/fullchain.pem \
+    --tls-key /etc/inboxguard/privkey.pem \
+    --require-tls \
+    --require-auth \
+    --auth-file /etc/inboxguard/users.txt \
+    --relay mail.internal.example:587 \
+    --relay-starttls \
+    --relay-ca /etc/ssl/certs/ca-certificates.crt \
+    --own-domain acme.org \
+    --recipient-domain acme.org \
+    --trusted "partner.org,vendor.example" \
+    --vips "Ada Lovelace <ada@acme.org>;Joel Okon <joel@acme.org>" \
+    --sensitivity medium \
+    --reject-high \
+    --max-bytes 10485760 \
+    --max-connections 500 \
+    --verbose
+
+If the upstream relay requires AUTH:
+
+  export INBOXGUARD_RELAY_USER=relay-client
+  export INBOXGUARD_RELAY_PASS='use-a-secret-store-value'
+
+If the listener uses implicit TLS on port 465 instead of STARTTLS, add:
+
+  --listen-secure
+
+Generate an inbound auth file with one user per line:
+
+  relay-client:use-a-long-random-secret
+
+  chmod 600 /etc/inboxguard/users.txt
+
+Prefer environment variables or --auth-file over --auth-pass/--relay-pass so
+secrets do not appear in process listings.
+
+
+6. SMTP GATEWAY OPTIONS
+-----------------------
+
+Listener:
+
+  --listen host:port          listen address (default 127.0.0.1:2525)
+  --listen-secure             implicit TLS instead of STARTTLS (needs cert/key)
+  --tls-cert file             certificate PEM
+  --tls-key file              private key PEM
+  --auth-user user            inbound AUTH username (or INBOXGUARD_SMTP_USER)
+  --auth-pass pass            inbound AUTH password (or INBOXGUARD_SMTP_PASS)
+  --auth-file file            user:password lines for inbound AUTH
+  --require-auth              require AUTH before MAIL FROM
+  --require-tls               require STARTTLS/implicit TLS before MAIL FROM
+  --allow-insecure-auth       allow AUTH without TLS (testing only)
+  --max-connections n         max concurrent clients (default 1000)
+  --timeout-seconds n         idle timeout in seconds, 0 disables (default 300)
+
+Relay:
+
+  --relay host:port           upstream SMTP server (required; [ipv6]:port for IPv6)
+  --relay-secure              implicit TLS to upstream (port 465 style)
+  --relay-starttls            require STARTTLS to upstream
+  --relay-ca file             custom CA bundle for upstream TLS
+  --relay-insecure            disable upstream cert verification (testing only)
+  --relay-allow-insecure-auth allow plaintext upstream AUTH to non-loopback relay
+  --relay-user user           upstream AUTH username (or INBOXGUARD_RELAY_USER)
+  --relay-pass pass           upstream AUTH password (or INBOXGUARD_RELAY_PASS)
+
+Detection and policy:
+
+  --own-domain domain         your organization's domain
+  --trusted domains           comma-separated trusted partner domains
+  --vips "Name <a@b>;..."     semicolon-separated protected people
+  --sensitivity level         low | medium | high (default medium)
+  --max-bytes n               reject larger messages with 552 (default 1048576)
+  --recipient-domain domains  comma-separated allowed recipient domains
+                              (default: --own-domain when set)
+  --allow-any-recipient       disable recipient domain restriction
+  --trusted-authserv-id id    comma-separated trusted Authentication-Results IDs
+  --require-auth-results      reject mail without trusted Authentication-Results
+  --require-dmarc-pass        reject mail unless trusted dmarc=pass is reported
+  --allow-ambiguous-headers   relay duplicate From/Reply-To/Return-Path with a
+                              HIGH verdict instead of rejecting
+  --allow-missing-from        relay messages without a parseable From header
+  --no-tag-subject            do not prefix suspicious subjects
+  --reject-high               reject HIGH messages at SMTP time with 550
+  --verbose                   log gateway events to stderr
+  --help                      show help
+
+
+7. WHAT THE GATEWAY DOES TO EACH MESSAGE
+----------------------------------------
+
+Inbound checks:
+
+  - Evaluates every From and Reply-To address, including MIME-encoded names,
+    address lists, comments, and trailing display comments.
+  - Rejects duplicate From, Reply-To, or Return-Path headers (550 5.6.0).
+  - Rejects missing or malformed From headers (550 5.6.0).
+  - Evaluates envelope MAIL FROM and Return-Path against header From domains.
+  - Uses trusted Authentication-Results for SPF, DKIM, and DMARC failures.
+  - Normalizes bare CR/LF in DATA to CRLF before dot-stuffing.
+  - Restricts recipients to --own-domain (or --recipient-domain) by default.
+
+Relaying:
+
+  - Adds X-InboxGuard-Verdict and X-InboxGuard-Signals headers.
+  - Adds the subject prefix [InboxGuard:SUSPICIOUS] or [InboxGuard:HIGH]
+    unless --no-tag-subject is set.
+  - Strips inbound Return-Path, all inbound X-InboxGuard-* headers, and
+    untrusted Authentication-Results headers so senders cannot forge metadata.
+  - Relays message bodies as raw bytes; attachments and 8-bit content are
+    preserved.
+  - Returns 552 for oversized DATA (or early 552 for MAIL FROM SIZE=).
+  - Returns 550 for InboxGuard policy rejections.
+  - Returns 451 for temporary upstream failures so the sending MTA retries.
+
+
+8. AUTHENTICATION-RESULTS TRUST (IMPORTANT)
+-------------------------------------------
+
+Only use --trusted-authserv-id when InboxGuard sits behind an MTA that
+authenticates incoming mail and stamps or overwrites Authentication-Results
+(for example Postfix with OpenDMARC/OpenDKIM).
+
+Example:
+
+  --trusted-authserv-id mx.acme.org
+
+With that flag, InboxGuard trusts only headers whose authserv-id matches
+mx.acme.org, scores spf/dkim/dmarc failures, and strips all other
+Authentication-Results headers.
+
+On a directly internet-facing MX without a verifying MTA, leave
+--trusted-authserv-id unset. All incoming Authentication-Results headers are
+then stripped. Do not enable --require-auth-results or --require-dmarc-pass
+without a real verifying layer, or legitimate mail may be rejected.
+
+InboxGuard itself does not perform DNS lookups for SPF, DKIM, or DMARC.
+
+
+9. TESTING A RUNNING GATEWAY
+----------------------------
+
+Using swaks (if installed):
+
+  swaks \
+    --server 127.0.0.1:2525 \
+    --to ada@acme.org \
+    --from service@paypa1.com \
+    --tls \
+    --auth-user relay-client \
+    --auth-password 'your-auth-password' \
+    --header "Subject: Verify your account" \
+    --body "Test message"
+
+Using openssl to inspect the SMTP conversation:
+
+  openssl s_client -starttls smtp -connect 127.0.0.1:2525 -crlf
+
+Using the test suite:
+
+  node --test test/
+
+Expected results:
+
+  - Lookalike/spoofed sender: HIGH, relaying adds InboxGuard headers and a
+    subject tag, or returns 550 when --reject-high is set.
+  - Legitimate sender: SAFE, message relayed with X-InboxGuard-Verdict: SAFE.
+  - Oversized message: 552 at DATA/SIZE.
+  - Duplicate or missing From: 550 5.6.0.
+  - Unauthenticated client when --require-auth is set: 530.
+  - Plaintext MAIL FROM when --require-tls is set: 530.
+
+
+10. TROUBLESHOOTING
+-------------------
+
+  "SMTP AUTH requires TLS"
+    Provide --tls-cert/--tls-key or use --listen-secure. --allow-insecure-auth
+    is only for loopback testing.
+
+  "requireAuth requires configured auth credentials"
+    Provide --auth-user/--auth-pass, env vars, or --auth-file.
+
+  "refusing to send SMTP relay credentials over plaintext"
+    Use --relay-starttls, --relay-secure, or a loopback relay. Only use
+    --relay-allow-insecure-auth for a trusted network.
+
+  "relay access denied" on RCPT TO
+    Recipients are limited to --own-domain by default. Add --recipient-domain
+    values or use --allow-any-recipient after confirming your upstream relay
+    controls recipients.
+
+  Mail is rejected with "ambiguous-headers"
+    The message had duplicate From/Reply-To/Return-Path headers. This is
+    intentional. Use --allow-ambiguous-headers to tag instead of reject.
+
+  No trust in Authentication-Results
+    Set --trusted-authserv-id to the authserv-id added by your verifying MTA.
+    Confirm the header reaches InboxGuard from that trusted hop.
+
+
+11. SAFETY AND LIMITS
+---------------------
+
+  - InboxGuard's detector is local and deterministic; it is a strong warning
+    layer, not a replacement for SPF/DKIM/DMARC enforcement, endpoint
+    protection, MFA, or staff procedures for payment changes.
+  - Never expose an inbound gateway to untrusted networks without recipient
+    restrictions and upstream relay controls.
+  - Keep TLS private keys and auth files readable only by the gateway user.
+  - Rotate credentials and prefer a secret manager or environment variables
+    over command-line passwords.
+  - Review X-InboxGuard-Verdict and X-InboxGuard-Signals in your mail flow and
+    tune --trusted, --vips, --sensitivity, and --reject-high for your users.

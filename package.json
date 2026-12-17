@@ -1,0 +1,19 @@
+{
+  "name": "inboxguard",
+  "version": "0.1.0",
+  "description": "Local-first email impersonation detection for small organizations. Zero dependencies, zero network calls.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "inboxguard": "./src/cli.js"
+  },
+  "scripts": {
+    "test": "node --test test/",
+    "demo": "node src/cli.js --demo",
+    "benchmark": "node scripts/benchmark.js",
+    "check": "node --test test/ && node scripts/benchmark.js"
+  }
+}
